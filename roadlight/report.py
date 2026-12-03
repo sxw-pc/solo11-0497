@@ -28,6 +28,10 @@ def timeline(db, when, seq):
             'zones': zones, 'windows': windows, 'plans': view.all('plan'),
             'predictions': {target: lighting.predict(view, samples) for target, samples in lighting.surfaces(view)},
             'acceptance': {key: row for key, row in view.all('acceptance').items() if key in zones},
+            'patrols': {key: row for key, row in view.all('patrol_snapshot').items()
+                        if row['zone'] in zones
+                        and zones[row['zone']]['rule'] == row['rule']
+                        and active(zones[row['zone']], view.when)},
             'road_evidence': view.all('road'), 'window_evidence': view.all('witness'),
             'cases': cases, 'claims': view.all('claim'), 'reviews': reviews,
             'closures': [row | {'case': key} for key, row in view.history('closure')],

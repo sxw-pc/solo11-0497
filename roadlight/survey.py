@@ -115,6 +115,40 @@ def dark_regions(zone, dark):
     return regions
 
 
+def cell_evidence(view, zone, zone_key, name, cell, evidence=None, combination_window=True):
+    """按道路实测的校准、现场组合与本轮运行规则收集一个网格的可信读数。
+
+    巡测单只用于暗区处置，校准与现场组合核对照旧，但不套用道路验收的
+    “本轮实际运行”时间窗（巡测派点本身不是灯具运行边界）。
+    """
+    if evidence is None:
+        evidence = view.all('road')
+    forecast = lighting.predict(view, cell['samples'])
+    values, rejected, outside = {}, [], []
+    since = lighting.combination_since(view, f'道路/{zone_key}/{name}') if combination_window else None
+    expected = {tuple(xy) for xy in cell['samples']}
+    candidates = sorted(((eid, item) for eid, item in evidence.items() if item['zone'] == zone_key
+                         and item['cell'] == name and item['rule'] == zone['rule']),
+                        key=lambda row: (row[1]['effective'], row[1]['seq']))
+    for eid, item in candidates:
+        reasons, receipts = trust(view, item, cell['samples'])
+        if item['combination'] != forecast['combination']:
+            reasons.append('实测组合与当前网格不符')
+        elif since and item['effective'] < since:
+            reasons.append('实测早于本轮实际运行')
+        if reasons:
+            rejected.append({'id': eid, 'seq': item['seq'], 'reasons': reasons})
+        for sample in item['readings']:
+            xy = tuple(sample['xy'])
+            if xy not in expected:
+                outside.append({'cell': name, 'id': eid, 'seq': item['seq'], **sample})
+            elif not reasons:
+                values[xy] = {**sample, 'id': eid, 'seq': item['seq'], 'receipts': receipts,
+                              'calibration': item['calibration']}
+    return {'values': values, 'rejected': rejected, 'outside': outside,
+            'combination': forecast['combination'], 'candidates': candidates}
+
+
 def refresh(view, key):
     zone = view.need('zone', key)
     if not active(zone, view.when):
@@ -124,29 +158,12 @@ def refresh(view, key):
     cells, missing, outside, rejected, required, dark = {}, [], [], [], [], []
     any_evidence = False
     for name, cell in zone['cells'].items():
-        forecast = lighting.predict(view, cell['samples'])
-        values = {}
-        since = lighting.combination_since(view, f'道路/{key}/{name}')
-        candidates = sorted(((eid, item) for eid, item in evidence.items() if item['zone'] == key
-                             and item['cell'] == name and item['rule'] == zone['rule']),
-                            key=lambda row: (row[1]['effective'], row[1]['seq']))
+        gathered = cell_evidence(view, zone, key, name, cell, evidence)
+        any_evidence = any_evidence or bool(gathered['candidates'])
+        values, rejected_rows, outside_rows = gathered['values'], gathered['rejected'], gathered['outside']
+        rejected.extend(rejected_rows)
+        outside.extend(outside_rows)
         expected = {tuple(xy) for xy in cell['samples']}
-        for eid, item in candidates:
-            any_evidence = True
-            reasons, receipts = trust(view, item, cell['samples'])
-            if item['combination'] != forecast['combination']:
-                reasons.append('实测组合与当前网格不符')
-            elif since and item['effective'] < since:
-                reasons.append('实测早于本轮实际运行')
-            if reasons:
-                rejected.append({'id': eid, 'seq': item['seq'], 'reasons': reasons})
-            for sample in item['readings']:
-                xy = tuple(sample['xy'])
-                if xy not in expected:
-                    outside.append({'cell': name, 'id': eid, 'seq': item['seq'], **sample})
-                elif not reasons:
-                    values[xy] = {**sample, 'id': eid, 'seq': item['seq'], 'receipts': receipts,
-                                  'calibration': item['calibration']}
         absent = expected - values.keys()
         missing.extend({'cell': name, 'xy': list(xy)} for xy in sorted(absent))
         measured = [sample['value'] for sample in values.values()]
@@ -154,7 +171,7 @@ def refresh(view, key):
             required.extend(measured)
         if any(value < zone['dark_threshold'] for value in measured):
             dark.append(name)
-        cells[name] = {'values': list(values.values()), 'combination': forecast['combination']}
+        cells[name] = {'values': list(values.values()), 'combination': gathered['combination']}
     regions = dark_regions(zone, dark)
     minimum = uniformity = mean = None
     if missing:
